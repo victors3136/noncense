@@ -1,14 +1,3 @@
-/*
- * Multi-threaded nonce search (pthreads).
- *
- * Each worker does exactly the same per-nonce work as the sequential
- * baseline; only the distribution differs. Workers claim fixed-size chunks of
- * nonce indices from a shared atomic counter (dynamic scheduling, so faster
- * cores simply claim more chunks) and publish matches into a shared atomic
- * minimum. A worker stops once the next chunk lies beyond the best match, and
- * every chunk below it is always searched completely, so the reported nonce
- * is the lowest matching index: the same one the sequential version finds.
- */
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -17,26 +6,23 @@
 #include <unistd.h>
 
 #include "../../lib/sha1/sha1.h"
+#include "../common/handler.h"
 #include "../common/nonce.h"
-#include "../common/search.h"
 
 #define DEFAULT_CHUNK_SIZE 4096
 #define NO_MATCH UINT64_MAX
 
-/* State shared by all workers. */
 typedef struct {
-  const uint8_t *input; /* B, read-only */
-  size_t input_len;
+  const char *input;
+  unsigned int input_len;
   const search_options *opts;
-  uint64_t chunk_size; /* nonce indices claimed per atomic operation */
+  uint64_t chunk_size;
 
-  /* Separate cache lines: next_index is written on every claim. */
-  _Alignas(64) _Atomic uint64_t next_index; /* first unclaimed index */
-  _Alignas(64) _Atomic uint64_t best_index; /* lowest match, or NO_MATCH */
-  _Atomic uint64_t attempts;                /* total nonces hashed */
+  _Alignas(64) _Atomic uint64_t next_index;
+  _Alignas(64) _Atomic uint64_t best_index;
+  _Atomic uint64_t attempts;
 } shared_state;
 
-/* Lowers *best to `candidate` if it is smaller. */
 static void atomic_store_min(_Atomic uint64_t *best, uint64_t candidate) {
   uint64_t current = atomic_load_explicit(best, memory_order_relaxed);
   while (candidate < current &&
@@ -46,65 +32,60 @@ static void atomic_store_min(_Atomic uint64_t *best, uint64_t candidate) {
   }
 }
 
-/*
- * Worker thread: hashes B||nonce_encode(i) for every index i of each chunk it
- * claims, until the indices run out or pass the best match.
- */
 static void *search_worker(void *arg) {
-  shared_state *shared = arg;
-  const search_options *opts = shared->opts;
-  const size_t k = opts->suffix_len;
-  const uint32_t message_len = (uint32_t)(shared->input_len + NONCE_LENGTH);
+  shared_state *global_state = arg;
+  const search_options *opts = global_state->opts;
+  const unsigned int suffix_len = opts->suffix_len;
+  const unsigned int message_len = global_state->input_len + NONCE_LENGTH;
 
-  /* Private copy of B||n so workers never write to shared memory per nonce. */
-  uint8_t *message = malloc(message_len);
+  char *message = malloc(message_len);
   if (!message) {
     perror("malloc");
     return NULL;
   }
-  memcpy(message, shared->input, shared->input_len);
-  uint8_t *nonce = message + shared->input_len;
-
-  uint8_t digest[DIGEST_BYTES];
-  char hex[DIGEST_HEX_CHARS + 1];
+  memcpy(message, global_state->input, global_state->input_len);
   uint64_t attempts = 0;
 
-  for (;;) {
-    uint64_t start = atomic_fetch_add_explicit(
-        &shared->next_index, shared->chunk_size, memory_order_relaxed);
+  while (1) {
+    const uint64_t start = atomic_fetch_add_explicit(&global_state->next_index,
+                                                     global_state->chunk_size,
+                                                     memory_order_relaxed);
     if (start >= opts->max_attempts ||
-        start >=
-            atomic_load_explicit(&shared->best_index, memory_order_relaxed))
+        start >= atomic_load_explicit(&global_state->best_index,
+                                      memory_order_relaxed)) {
       break;
+    }
 
-    uint64_t end = start + shared->chunk_size;
-    if (end > opts->max_attempts)
+    uint64_t end = start + global_state->chunk_size;
+    if (end > opts->max_attempts) {
       end = opts->max_attempts;
+    }
 
     for (uint64_t i = start; i < end; i++) {
+      char *nonce = message + global_state->input_len;
+      char checksum[CHECKSUM_BYTE_LENGTH];
       nonce_encode(i, nonce);
-      sha1(digest, message, message_len);
-      digest_to_hex(digest, hex);
+      sha1(checksum, message, message_len);
+
+      char hex[CHECKSUM_HEX_LENGTH + 1];
+      checksum_to_hex(checksum, hex);
       attempts++;
-      if (memcmp(hex + DIGEST_HEX_CHARS - k, opts->suffix, k) == 0) {
-        atomic_store_min(&shared->best_index, i);
-        break; /* the rest of this chunk can only hold larger indices */
+      if (memcmp(hex + CHECKSUM_HEX_LENGTH - suffix_len, opts->suffix,
+                 suffix_len) == 0) {
+        atomic_store_min(&global_state->best_index, i);
+        break;
       }
     }
   }
 
-  atomic_fetch_add_explicit(&shared->attempts, attempts, memory_order_relaxed);
+  atomic_fetch_add_explicit(&global_state->attempts, attempts,
+                            memory_order_relaxed);
   free(message);
   return NULL;
 }
 
-/*
- * Runs `num_threads` workers over nonce indices 0 .. max_attempts-1 and
- * reports the lowest matching index. Returns 0, or -1 if threads could not
- * be started.
- */
-static int search(const uint8_t *input, size_t input_len,
-                  const search_options *opts, unsigned num_threads,
+static int search(const char *input, unsigned int input_len,
+                  const search_options *opts, unsigned int num_threads,
                   uint64_t chunk_size, search_result *result) {
   shared_state shared = {
       .input = input,
@@ -125,37 +106,37 @@ static int search(const uint8_t *input, size_t input_len,
   *result = (search_result){0};
   double start = nonce_time_now();
 
-  unsigned started = 0;
+  unsigned int started = 0;
   for (; started < num_threads; started++) {
     if (pthread_create(&threads[started], NULL, search_worker, &shared) != 0) {
       perror("pthread_create");
-      /* Make the running workers stop at their next claim. */
       atomic_store(&shared.best_index, 0);
       break;
     }
   }
-  for (unsigned t = 0; t < started; t++)
+  for (unsigned int t = 0; t < started; t++) {
     pthread_join(threads[t], NULL);
+  }
 
-  result->seconds = nonce_time_now() - start;
+  result->seconds_ellapsed = nonce_time_now() - start;
   free(threads);
-  if (started < num_threads)
+  if (started < num_threads) {
     return -1;
+  }
 
   result->attempts = atomic_load(&shared.attempts);
   uint64_t best = atomic_load(&shared.best_index);
   if (best != NO_MATCH) {
-    /* Recompute the winning digest for the report. */
-    uint8_t *message = malloc(input_len + NONCE_LENGTH);
+    char *message = malloc(input_len + NONCE_LENGTH);
     if (!message) {
       perror("malloc");
       return -1;
     }
-    uint8_t digest[DIGEST_BYTES];
+    char checksum[CHECKSUM_BYTE_LENGTH];
     memcpy(message, input, input_len);
     nonce_encode(best, message + input_len);
-    sha1(digest, message, (uint32_t)(input_len + NONCE_LENGTH));
-    digest_to_hex(digest, result->digest_hex);
+    sha1(checksum, message, input_len + NONCE_LENGTH);
+    checksum_to_hex(checksum, result->checksum_hex);
     memcpy(result->nonce, message + input_len, NONCE_LENGTH);
     result->found = 1;
     free(message);
@@ -163,7 +144,6 @@ static int search(const uint8_t *input, size_t input_len,
   return 0;
 }
 
-/* Parses a positive integer option value into *out. Returns 0 or -1. */
 static int parse_positive(const char *arg, char flag, uint64_t *out) {
   char *end;
   unsigned long long value = strtoull(arg, &end, 0);
@@ -187,18 +167,18 @@ int main(int argc, char **argv) {
   uint64_t num_threads = online_cpus > 0 ? (uint64_t)online_cpus : 1;
   uint64_t chunk_size = DEFAULT_CHUNK_SIZE;
 
-  int opt;
-  while ((opt = getopt(argc, argv, SEARCH_OPTSTRING "t:c:h")) != -1) {
-    int handled = search_parse_option(opt, optarg, &opts);
+  int option;
+  while ((option = getopt(argc, argv, SEARCH_OPTSTRING "t:c:h")) != -1) {
+    int handled = search_parse_option(option, optarg, &opts);
     if (handled < 0)
       return EXIT_USAGE;
     if (handled)
       continue;
 
-    if (opt == 't') {
+    if (option == 't') {
       if (parse_positive(optarg, 't', &num_threads) != 0)
         return EXIT_USAGE;
-    } else if (opt == 'c') {
+    } else if (option == 'c') {
       if (parse_positive(optarg, 'c', &chunk_size) != 0)
         return EXIT_USAGE;
     } else {
@@ -219,8 +199,8 @@ int main(int argc, char **argv) {
     return EXIT_USAGE;
   }
 
-  size_t input_len;
-  uint8_t *message = search_load_message(&opts, &input_len);
+  unsigned int input_len;
+  char *message = search_load_message(&opts, &input_len);
   if (!message)
     return EXIT_USAGE;
 
@@ -228,7 +208,7 @@ int main(int argc, char **argv) {
   search_print_header(input_len, &opts);
   printf("threads : %llu (chunk %llu)\n", (unsigned long long)num_threads,
          (unsigned long long)chunk_size);
-  int failed = search(message, input_len, &opts, (unsigned)num_threads,
+  int failed = search(message, input_len, &opts, (unsigned int)num_threads,
                       chunk_size, &result);
   free(message);
   if (failed)

@@ -1,20 +1,18 @@
-#include "search.h"
-
 #include <inttypes.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "handler.h"
 
 void search_options_init(search_options *opts) {
   *opts = (search_options){.max_attempts = NONCE_DOMAIN};
 }
 
-int search_parse_option(int opt, const char *arg, search_options *opts) {
-  switch (opt) {
+int search_parse_option(int option, const char *arg, search_options *opts) {
+  switch (option) {
   case 's':
-    opts->text = arg;
-    return 1;
-  case 'f':
-    opts->file = arg;
+    opts->input_text = arg;
     return 1;
   case 'x':
     opts->suffix = arg;
@@ -34,8 +32,8 @@ int search_parse_option(int opt, const char *arg, search_options *opts) {
 }
 
 int search_validate_options(search_options *opts) {
-  if ((opts->text == NULL) == (opts->file == NULL)) {
-    fprintf(stderr, "exactly one of -s TEXT or -f FILE is required\n");
+  if (opts->input_text == NULL) {
+    fprintf(stderr, "-s TEXT is required\n");
     return -1;
   }
   if (opts->suffix == NULL) {
@@ -44,7 +42,8 @@ int search_validate_options(search_options *opts) {
   }
   opts->suffix_len = nonce_suffix_length(opts->suffix);
   if (opts->suffix_len == 0) {
-    fprintf(stderr, "suffix must be 1..40 lowercase hex digits\n");
+    fprintf(stderr, "suffix must be 1..%d lowercase hex digits\n",
+            CHECKSUM_HEX_LENGTH);
     return -1;
   }
   if (opts->max_attempts > NONCE_DOMAIN)
@@ -56,72 +55,56 @@ void search_print_usage(const char *program_name, const char *extra_synopsis,
                         const char *extra_help) {
   fprintf(
       stderr,
-      "usage: %s (-s TEXT | -f FILE) -x SUFFIX [-m MAX_ATTEMPTS]%s\n"
+      "usage: %s -s TEXT -x SUFFIX [-m MAX_ATTEMPTS]%s\n"
       "  -s TEXT    input buffer B given as a string\n"
-      "  -f FILE    input buffer B read from a file (raw bytes)\n"
       "  -x SUFFIX  lowercase hex suffix the SHA-1 hex digest must end with\n"
       "  -m N       stop after N nonces (default: whole %d-char nonce space)\n"
       "%s",
       program_name, extra_synopsis, NONCE_LENGTH, extra_help);
 }
 
-uint8_t *search_load_message(const search_options *opts, size_t *input_len) {
-  size_t len;
-  uint8_t *input;
+char *search_load_message(const search_options *opts, unsigned int *input_len) {
+  const size_t len = strlen(opts->input_text);
 
-  if (opts->file) {
-    input = nonce_read_file(opts->file, &len);
-  } else {
-    len = strlen(opts->text);
-    input = malloc(len + NONCE_LENGTH);
-    if (input)
-      memcpy(input, opts->text, len);
-  }
-  if (!input) {
-    if (!opts->file)
-      perror("malloc");
-    return NULL;
-  }
-
-  /* sha1() takes a 32-bit length. */
-  if (len > UINT32_MAX - NONCE_LENGTH) {
+  /* sha1() takes an unsigned int length. */
+  if (len > UINT_MAX - NONCE_LENGTH) {
     fprintf(stderr, "input too large\n");
-    free(input);
     return NULL;
   }
 
-  uint8_t *message = realloc(input, len + NONCE_LENGTH);
+  char *message = malloc(len + NONCE_LENGTH);
   if (!message) {
-    perror("realloc");
-    free(input);
+    perror("malloc");
     return NULL;
   }
-  *input_len = len;
+  memcpy(message, opts->input_text, len);
+  *input_len = (unsigned int)len;
   return message;
 }
 
-void search_print_header(size_t input_len, const search_options *opts) {
+void search_print_header(unsigned int input_len, const search_options *opts) {
   /* 16^k is the expected number of attempts for a uniformly random hash. */
   double expected_attempts = 1.0;
-  for (size_t i = 0; i < opts->suffix_len; i++)
+  for (unsigned int i = 0; i < opts->suffix_len; i++)
     expected_attempts *= 16.0;
 
-  printf("input   : %zu bytes\n", input_len);
-  printf("suffix  : %s (k=%zu, expected ~%.3g attempts)\n", opts->suffix,
+  printf("input   : %u bytes\n", input_len);
+  printf("suffix  : %s (k=%u, expected ~%.3g attempts)\n", opts->suffix,
          opts->suffix_len, expected_attempts);
 }
 
 void search_print_result(const search_result *result) {
   if (result->found) {
     printf("nonce   : %.*s\n", NONCE_LENGTH, (const char *)result->nonce);
-    printf("sha1    : %s\n", result->digest_hex);
+    printf("sha1    : %s\n", result->checksum_hex);
   } else {
     printf("nonce   : not found\n");
   }
 
   printf("attempts: %" PRIu64 "\n", result->attempts);
-  printf("time    : %.3f s\n", result->seconds);
+  printf("time    : %.3f s\n", result->seconds_ellapsed);
   printf("rate    : %.3f MH/s\n",
-         result->seconds > 0 ? (double)result->attempts / result->seconds * 1e-6
-                             : 0.0);
+         result->seconds_ellapsed > 0
+             ? (double)result->attempts / result->seconds_ellapsed * 1e-6
+             : 0.0);
 }

@@ -20,38 +20,35 @@ extern "C" {
 /* Number of distinct nonces: 64^NONCE_LENGTH. */
 #define NONCE_DOMAIN (UINT64_C(1) << (6 * NONCE_LENGTH))
 
-#define DIGEST_BYTES 20
-#define DIGEST_HEX_CHARS (2 * DIGEST_BYTES)
+/* SHA-1 checksum size in bytes. */
+#define CHECKSUM_BYTE_LENGTH 20
+/* Two lowercase hex digits per checksum byte. */
+#define CHECKSUM_HEX_LENGTH (2 * CHECKSUM_BYTE_LENGTH)
 
-/* base64url symbols; NONCE_ALPHABET[d] encodes the 6-bit digit d. */
+/* The 64 nonce symbols; NONCE_ALPHABET[d] encodes the base-64 digit d. */
 extern const char NONCE_ALPHABET[];
 
 /*
  * Writes nonce number `index` into `out` as NONCE_LENGTH base-64 digits,
  * most significant first. `out` is not NUL-terminated.
  */
-void nonce_encode(uint64_t index, uint8_t out[NONCE_LENGTH]);
+void nonce_encode(uint64_t index, char out[NONCE_LENGTH]);
 
 /*
- * Writes `digest` as 40 lowercase hex digits plus a terminating NUL.
+ * Writes `checksum` as `CHECKSUM_HEX_LENGTH` lowercase hex digits plus a
+ * terminating NUL.
  */
-void digest_to_hex(const uint8_t digest[DIGEST_BYTES],
-                   char out[DIGEST_HEX_CHARS + 1]);
+void checksum_to_hex(const char checksum[CHECKSUM_BYTE_LENGTH],
+                     char out[CHECKSUM_HEX_LENGTH + 1]);
 
 /*
- * Returns the suffix length k, or 0 if `suffix` is not 1..40 lowercase hex
- * digits.
+ * Returns the suffix length k, or 0 if `suffix` is not 1..CHECKSUM_HEX_LENGTH
+ * lowercase hex digits.
  */
-size_t nonce_suffix_length(const char *suffix);
+unsigned int nonce_suffix_length(const char *suffix);
 
 /*
- * Reads a whole file into a malloc'd buffer and stores its size in *len.
- * Returns NULL (after printing the reason) on error. The caller frees it.
- */
-uint8_t *nonce_read_file(const char *path, size_t *len);
-
-/*
- * Monotonic wall-clock time in seconds, for measuring elapsed intervals.
+ * Time in seconds, for measuring elapsed intervals.
  */
 double nonce_time_now(void);
 

@@ -1,75 +1,49 @@
-#include "nonce.h"
-
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#include "nonce.h"
+
+#define upper_nibble(val) (((val)&0xf0) >> 4)
+#define lower_nibble(val) (((val)&0x0f) >> 0)
+#define is_hex_digit(val)                                                      \
+  (((val) >= '0' && (val) <= '9') || ((val) >= 'a' && (val) <= 'f'))
 
 const char NONCE_ALPHABET[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-void nonce_encode(uint64_t index, uint8_t out[NONCE_LENGTH]) {
+void nonce_encode(uint64_t index, char out[NONCE_LENGTH]) {
   for (int pos = NONCE_LENGTH - 1; pos >= 0; pos--) {
-    out[pos] = (uint8_t)NONCE_ALPHABET[index & 63];
+    out[pos] = NONCE_ALPHABET[index & 63];
     index >>= 6;
   }
 }
 
-void digest_to_hex(const uint8_t digest[DIGEST_BYTES],
-                   char out[DIGEST_HEX_CHARS + 1]) {
+void checksum_to_hex(const char checksum[CHECKSUM_BYTE_LENGTH],
+                     char out[CHECKSUM_HEX_LENGTH + 1]) {
   static const char hex[] = "0123456789abcdef";
-  for (int i = 0; i < DIGEST_BYTES; i++) {
-    out[2 * i] = hex[digest[i] >> 4];
-    out[2 * i + 1] = hex[digest[i] & 0xf];
+  for (int i = 0; i < CHECKSUM_BYTE_LENGTH; i++) {
+    out[2 * i] = hex[upper_nibble(checksum[i])];
+    out[2 * i + 1] = hex[lower_nibble(checksum[i])];
   }
-  out[DIGEST_HEX_CHARS] = '\0';
+
+  out[CHECKSUM_HEX_LENGTH] = 0;
 }
 
-size_t nonce_suffix_length(const char *suffix) {
-  size_t k = strlen(suffix);
-  if (k == 0 || k > DIGEST_HEX_CHARS)
+unsigned int nonce_suffix_length(const char *suffix) {
+  const size_t suffix_length = strlen(suffix);
+  if (!suffix_length || suffix_length > CHECKSUM_HEX_LENGTH) {
     return 0;
-  for (size_t i = 0; i < k; i++) {
-    char c = suffix[i];
-    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+  }
+
+  for (const char *current_it = suffix; *current_it; ++current_it) {
+    char current = *current_it;
+    if (!is_hex_digit(current)) {
+      fprintf(stderr, "suffix contains invalid character: %c\n", current);
       return 0;
-  }
-  return k;
-}
-
-uint8_t *nonce_read_file(const char *path, size_t *len) {
-  FILE *f = fopen(path, "rb");
-  if (!f) {
-    perror(path);
-    return NULL;
-  }
-
-  /* Grow geometrically so pipes and files of unknown size work too. */
-  size_t capacity = 4096, size = 0;
-  uint8_t *buf = malloc(capacity);
-  while (buf) {
-    size += fread(buf + size, 1, capacity - size, f);
-    if (size < capacity)
-      break;
-    capacity *= 2;
-    uint8_t *grown = realloc(buf, capacity);
-    if (!grown) {
-      free(buf);
-      buf = NULL;
-    } else {
-      buf = grown;
     }
   }
-
-  if (!buf || ferror(f)) {
-    fprintf(stderr, "%s: read failed\n", path);
-    free(buf);
-    fclose(f);
-    return NULL;
-  }
-  fclose(f);
-  *len = size;
-  return buf;
+  return (unsigned int)suffix_length;
 }
 
 double nonce_time_now(void) {
