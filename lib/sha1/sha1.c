@@ -4,8 +4,10 @@ By Steve Reid <steve@edmweb.com>
 100% Public Domain
 
 Source: https://github.com/clibs/sha1
-Local changes: endianness detection uses the compiler's __BYTE_ORDER__,
-SHA1() returns the raw 20-byte digest.
+Local changes:
+  - endianness detection uses the compiler's __BYTE_ORDER__
+  - snake_case API (sha1_init/update/final/transform), sha1() one-shot helper
+  - uint8_t buffers and SHA1_* size constants from sha1.h
 
 Test Vectors (from FIPS PUB 180-1)
 "abc"
@@ -24,9 +26,13 @@ A million repetitions of "a"
 
 #include "sha1.h"
 
+/* 32-bit rotate left. */
 #define rol(value, bits) (((value) << (bits)) | ((value) >> (32 - (bits))))
 
-/* blk0() and blk() perform the initial expand. */
+/*
+ * Message schedule, computed in place in a 16-word ring buffer:
+ * blk0(i) loads big-endian word W[i] (i < 16), blk(i) derives W[i] for i >= 16.
+ */
 /* I got the idea of expanding during the round function from SSLeay */
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #define blk0(i)                                                                \
@@ -42,7 +48,11 @@ A million repetitions of "a"
                               block->l[(i + 2) & 15] ^ block->l[i & 15],       \
                           1))
 
-/* (R0+R1), R2, R3, R4 are the different operations used in SHA1 */
+/*
+ * One SHA-1 step each. R0/R1: steps 0-19 (Ch), R2: 20-39 (Parity),
+ * R3: 40-59 (Maj), R4: 60-79 (Parity). Callers rotate the variable order
+ * instead of shuffling a..e between steps.
+ */
 #define R0(v, w, x, y, z, i)                                                   \
   z += ((w & (x ^ y)) ^ y) + blk0(i) + 0x5A827999 + rol(v, 5);                 \
   w = rol(w, 30);
@@ -60,19 +70,19 @@ A million repetitions of "a"
   w = rol(w, 30);
 
 /* Hash a single 512-bit block. This is the core of the algorithm. */
-
-void sha1_transform(uint32_t state[5], const unsigned char buffer[64]) {
+void sha1_transform(uint32_t state[SHA1_STATE_WORDS],
+                    const uint8_t buffer[SHA1_BLOCK_BYTES]) {
   uint32_t a, b, c, d, e;
 
   typedef union {
-    unsigned char c[64];
+    uint8_t c[SHA1_BLOCK_BYTES];
     uint32_t l[16];
   } CHAR64LONG16;
 
 #ifdef SHA1HANDSOFF
   CHAR64LONG16 block[1]; /* use array to appear as a pointer */
 
-  memcpy(block, buffer, 64);
+  memcpy(block, buffer, SHA1_BLOCK_BYTES);
 #else
   /* The following had better never be used because it causes the
    * pointer-to-const buffer to be cast into a pointer to non-const.
@@ -186,8 +196,7 @@ void sha1_transform(uint32_t state[5], const unsigned char buffer[64]) {
 #endif
 }
 
-/* SHA1Init - Initialize new context */
-
+/* Reset context to the FIPS 180 initial hash value and zero length. */
 void sha1_init(sha1_context *context) {
   /* SHA1 initialization constants */
   context->state[0] = 0x67452301;
@@ -198,13 +207,13 @@ void sha1_init(sha1_context *context) {
   context->count[0] = context->count[1] = 0;
 }
 
-/* Run your data through this. */
-
-void sha1_update(sha1_context *context, const unsigned char *data,
-                 uint32_t len) {
-  uint32_t i;
-
-  uint32_t j;
+/*
+ * Append data to the message: top up the partial block in context->buffer,
+ * hash every complete 64-byte block, and keep the remainder for later.
+ */
+void sha1_update(sha1_context *context, const uint8_t *data, uint32_t len) {
+  uint32_t i; /* bytes of data consumed so far */
+  uint32_t j; /* bytes already waiting in context->buffer */
 
   j = context->count[0];
   if ((context->count[0] += len << 3) < j)
@@ -223,19 +232,18 @@ void sha1_update(sha1_context *context, const unsigned char *data,
   memcpy(&context->buffer[j], &data[i], len - i);
 }
 
-/* Add padding and return the message digest. */
+/*
+ * Pad with 0x80, zeros up to 56 mod 64, then the 64-bit big-endian bit length;
+ * write the big-endian digest and wipe the context.
+ */
+void sha1_final(uint8_t digest[SHA1_DIGEST_BYTES], sha1_context *context) {
+  uint8_t finalcount[8]; /* message bit length, big-endian */
+  uint8_t c;
 
-void sha1_final(unsigned char digest[20], sha1_context *context) {
-  unsigned i;
-
-  unsigned char finalcount[8];
-
-  unsigned char c;
-
-  for (i = 0; i < 8; i++) {
-    finalcount[i] = (unsigned char)((context->count[(i >= 4 ? 0 : 1)] >>
-                                     ((3 - (i & 3)) * 8)) &
-                                    255); /* Endian independent */
+  for (unsigned i = 0; i < 8; i++) {
+    finalcount[i] = (uint8_t)((context->count[(i >= 0b100 ? 0 : 1)] >>
+                               ((0b11 - (i & 0b11)) * 0b1000)) &
+                              0xFF); /* Endian independent */
   }
   c = 0200;
   sha1_update(context, &c, 1);
@@ -244,16 +252,18 @@ void sha1_final(unsigned char digest[20], sha1_context *context) {
     sha1_update(context, &c, 1);
   }
   sha1_update(context, finalcount, 8); /* Should cause a SHA1Transform() */
-  for (i = 0; i < 20; i++) {
+  for (unsigned i = 0; i < SHA1_DIGEST_BYTES; i++) {
     digest[i] =
-        (unsigned char)((context->state[i >> 2] >> ((3 - (i & 3)) * 8)) & 255);
+        (uint8_t)((context->state[i >> 2] >> ((3 - (i & 3)) * 8)) & 255);
   }
   /* Wipe variables */
   memset(context, '\0', sizeof(*context));
   memset(&finalcount, '\0', sizeof(finalcount));
 }
 
-void sha1(unsigned char digest[20], const unsigned char *data, uint32_t len) {
+/* One-shot hash: init, a single update, final. */
+void sha1(uint8_t digest[SHA1_DIGEST_BYTES], const uint8_t *data,
+          uint32_t len) {
   sha1_context ctx;
 
   sha1_init(&ctx);

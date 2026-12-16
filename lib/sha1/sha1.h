@@ -4,6 +4,7 @@
 /*
    SHA-1 in C
    By Steve Reid <steve@edmweb.com>
+   100% Public Domain
  */
 
 #include <stdint.h>
@@ -12,27 +13,38 @@
 extern "C" {
 #endif
 
-static const unsigned sha1_context_state_sz = 5;
-static const unsigned sha1_context_count_sz = 2;
-static const unsigned sha1_context_buffer_sz = 64;
+/* Macros rather than const variables: C needs constant expressions for array
+ * sizes. */
+#define SHA1_STATE_WORDS 5
+#define SHA1_BLOCK_BYTES 64
+#define SHA1_DIGEST_BYTES 20
 
+/* Streaming hash state. Initialise with sha1_init() before use. */
 typedef struct {
-  uint32_t state[sha1_context_state_sz];
-  uint32_t count[sha1_context_count_sz];
-  uint8_t buffer[sha1_context_buffer_sz];
+  uint32_t state[SHA1_STATE_WORDS]; /* running hash value h0..h4 */
+  uint32_t count[2]; /* message length in bits, {low, high} word */
+  uint8_t buffer[SHA1_BLOCK_BYTES]; /* bytes not yet consumed by a full block */
 } sha1_context;
 
-void sha1_transform(uint32_t state[sha1_context_state_sz],
-                    const uint8_t buffer[sha1_context_buffer_sz]);
+/*
+ * Compression function: folds one 64-byte block into state.
+ * This is the hot path of every nonce search.
+ */
+void sha1_transform(uint32_t state[SHA1_STATE_WORDS],
+                    const uint8_t block[SHA1_BLOCK_BYTES]);
 
+/* Resets context to the SHA-1 initial hash value and zero length. */
 void sha1_init(sha1_context *context);
 
+/* Appends len bytes of data to the message; may be called any number of times.
+ */
 void sha1_update(sha1_context *context, const uint8_t *data, uint32_t len);
 
-void sha1_final(uint8_t digest[20], sha1_context *context);
+/* Pads the message, writes the 20-byte digest and wipes context. */
+void sha1_final(uint8_t digest[SHA1_DIGEST_BYTES], sha1_context *context);
 
-/* One-shot convenience: digest is the 20-byte raw hash. */
-void sha1(uint8_t hash[20], const uint8_t *data, uint32_t len);
+/* One-shot hash of data[0..len) into the raw 20-byte digest. */
+void sha1(uint8_t digest[SHA1_DIGEST_BYTES], const uint8_t *data, uint32_t len);
 
 #ifdef __cplusplus
 }
