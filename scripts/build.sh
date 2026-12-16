@@ -79,15 +79,18 @@ compile() {
     esac
 }
 
-# SHA-1 and src/common are linked into every target.
+# src/common is linked into every target; SHA1_OBJ only into CPU targets,
+# because cuda.cu compiles lib/sha1/sha1.c itself for host and device.
+SHA1_OBJ="$(obj_path lib/sha1/sha1.c)"
+compile lib/sha1/sha1.c
 HOST_OBJS=()
-for src in lib/sha1/sha1.c src/common/*.c; do
+for src in src/common/*.c; do
     compile "$src"
     HOST_OBJS+=("$(obj_path "$src")")
 done
 
 # build_cpu <target> <dir> [flags...]: compiles all .c/.cpp files in <dir> and
-# links them with HOST_OBJS into build/<mode>/<target>.
+# links them with SHA1_OBJ and HOST_OBJS into build/<mode>/<target>.
 build_cpu() {
     local target="$1" dir="$2"; shift 2
     wanted "$target" || return 0
@@ -102,7 +105,7 @@ build_cpu() {
         objs+=("$(obj_path "$s")")
         [[ "$s" == *.cpp ]] && linker="$CXX"
     done
-    run "$linker" "${OPT_FLAGS[@]}" "${objs[@]}" "${HOST_OBJS[@]}" "$@" -o "$OUT/$target"
+    run "$linker" "${OPT_FLAGS[@]}" "${objs[@]}" "$SHA1_OBJ" "${HOST_OBJS[@]}" "$@" -o "$OUT/$target"
 }
 
 # build_cuda: builds cuda from src/cuda; skipped when nvcc is unavailable.
@@ -126,7 +129,7 @@ build_cuda() {
 }
 
 if wanted test_sha1 && [[ -f tests/test_sha1.c ]]; then
-    run "$CC" "${CFLAGS[@]}" tests/test_sha1.c "${HOST_OBJS[@]}" -o "$OUT/test_sha1"
+    run "$CC" "${CFLAGS[@]}" tests/test_sha1.c "$SHA1_OBJ" "${HOST_OBJS[@]}" -o "$OUT/test_sha1"
 fi
 build_cpu seq src/seq
 build_cpu mt  src/mt -pthread

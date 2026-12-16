@@ -9,6 +9,13 @@
 
 #include <stdint.h>
 
+/* Under nvcc the same code compiles for both CPU and GPU. */
+#ifdef __CUDACC__
+#define SHA1_HD __host__ __device__
+#else
+#define SHA1_HD
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -30,21 +37,24 @@ typedef struct {
  * Compression function: folds one 64-byte block into state.
  * This is the hot path of every nonce search.
  */
-void sha1_transform(uint32_t state[SHA1_STATE_WORDS],
-                    const uint8_t block[SHA1_BLOCK_BYTES]);
+SHA1_HD void sha1_transform(uint32_t state[SHA1_STATE_WORDS],
+                            const uint8_t block[SHA1_BLOCK_BYTES]);
 
 /* Resets context to the SHA-1 initial hash value and zero length. */
-void sha1_init(sha1_context *context);
+SHA1_HD void sha1_init(sha1_context *context);
 
 /* Appends len bytes of data to the message; may be called any number of times.
  */
-void sha1_update(sha1_context *context, const uint8_t *data, uint32_t len);
+SHA1_HD void sha1_update(sha1_context *context, const uint8_t *data,
+                         uint32_t len);
 
-/* Pads the message, writes the 20-byte digest and wipes context. */
-void sha1_final(uint8_t digest[SHA1_DIGEST_BYTES], sha1_context *context);
+/* Pads the message and writes the 20-byte digest. */
+SHA1_HD void sha1_final(uint8_t digest[SHA1_DIGEST_BYTES],
+                        sha1_context *context);
 
 /* One-shot hash of data[0..len) into the raw 20-byte digest. */
-void sha1(uint8_t digest[SHA1_DIGEST_BYTES], const uint8_t *data, uint32_t len);
+SHA1_HD void sha1(uint8_t digest[SHA1_DIGEST_BYTES], const uint8_t *data,
+                  uint32_t len);
 
 #ifdef __cplusplus
 }
