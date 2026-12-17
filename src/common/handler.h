@@ -10,13 +10,19 @@
 extern "C" {
 #endif
 
-/* Process exit codes, also relied on by scripts. */
+/*
+ * Process exit codes, also relied on by scripts.
+ */
 enum { EXIT_FOUND = 0, EXIT_NOT_FOUND = 1, EXIT_USAGE = 2 };
 
-/* getopt() letters handled by search_parse_option(). */
+/*
+ * getopt() letters handled by search_parse_option().
+ */
 #define SEARCH_OPTSTRING "s:x:m:"
 
-/* Options common to all solvers. */
+/*
+ * Options common to all solvers.
+ */
 typedef struct {
   const char *input_text;  /* -s: the text the nonce is appended to */
   const char *suffix;      /* -x: hex suffix the checksum must end with */
@@ -33,7 +39,9 @@ typedef struct {
   double seconds_ellapsed; /* wall-clock time of the search only */
 } search_result;
 
-/* Resets `opts` to defaults: no input, no suffix, whole nonce domain. */
+/*
+ * Sets `opts` defaults.
+ */
 void search_options_init(search_options *opts);
 
 /*
@@ -62,11 +70,13 @@ void search_print_usage(const char *program_name, const char *extra_synopsis,
  */
 char *search_load_message(const search_options *opts, unsigned int *input_len);
 
-/* Prints the search parameters before the run. */
+/*
+ * Prints the search parameters before the run.
+ */
 void search_print_header(unsigned int input_len, const search_options *opts);
 
 /*
- * Prints the result; scripts parse the "nonce   : " line.
+ * Prints the result.
  */
 void search_print_result(const search_result *result);
 

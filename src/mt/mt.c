@@ -11,12 +11,18 @@
 
 #define DEFAULT_CHUNK_SIZE 4096
 #define NO_MATCH UINT64_MAX
+#define NONCES_PER_GROUP NONCE_BASE
 
 typedef struct {
-  const char *input;
-  unsigned int input_len;
   const search_options *opts;
   uint64_t chunk_size;
+
+  unsigned int midstate[SHA1_STATE_WORDS];
+  char tail[2 * SHA1_BLOCK_BYTES];
+  unsigned int tail_blocks;
+  unsigned int nonce_offset;
+  unsigned int mask[CHECKSUM_WORD_LENGTH];
+  unsigned int target[CHECKSUM_WORD_LENGTH];
 
   _Alignas(64) _Atomic uint64_t next_index;
   _Alignas(64) _Atomic uint64_t best_index;
@@ -35,15 +41,16 @@ static void atomic_store_min(_Atomic uint64_t *best, uint64_t candidate) {
 static void *search_worker(void *arg) {
   shared_state *global_state = arg;
   const search_options *opts = global_state->opts;
-  const unsigned int suffix_len = opts->suffix_len;
-  const unsigned int message_len = global_state->input_len + NONCE_LENGTH;
 
-  char *message = malloc(message_len);
-  if (!message) {
-    perror("malloc");
-    return NULL;
-  }
-  memcpy(message, global_state->input, global_state->input_len);
+  char tail[2 * SHA1_BLOCK_BYTES];
+  unsigned int midstate[SHA1_STATE_WORDS], mask[CHECKSUM_WORD_LENGTH],
+      target[CHECKSUM_WORD_LENGTH];
+  memcpy(tail, global_state->tail, sizeof(tail));
+  memcpy(midstate, global_state->midstate, sizeof(midstate));
+  memcpy(mask, global_state->mask, sizeof(mask));
+  memcpy(target, global_state->target, sizeof(target));
+  const unsigned int tail_blocks = global_state->tail_blocks;
+  char *nonce = tail + global_state->nonce_offset;
   uint64_t attempts = 0;
 
   while (1) {
@@ -61,26 +68,45 @@ static void *search_worker(void *arg) {
       end = opts->max_attempts;
     }
 
-    for (uint64_t i = start; i < end; i++) {
-      char *nonce = message + global_state->input_len;
-      char checksum[CHECKSUM_BYTE_LENGTH];
-      nonce_encode(i, nonce);
-      sha1(checksum, message, message_len);
+    /* Indices in a group differ only in the last nonce character. */
+    int found = 0;
+    for (uint64_t group_start = start; group_start < end && !found;) {
+      nonce_encode(group_start, nonce);
+      const unsigned int first = group_start % NONCES_PER_GROUP;
+      const uint64_t remaining = end - group_start;
+      const unsigned int count = remaining < NONCES_PER_GROUP - first
+                                     ? (unsigned int)remaining
+                                     : NONCES_PER_GROUP - first;
 
-      char hex[CHECKSUM_HEX_LENGTH + 1];
-      checksum_to_hex(checksum, hex);
-      attempts++;
-      if (memcmp(hex + CHECKSUM_HEX_LENGTH - suffix_len, opts->suffix,
-                 suffix_len) == 0) {
-        atomic_store_min(&global_state->best_index, i);
-        break;
+      for (unsigned int c = first; c < first + count; c++) {
+        nonce[NONCE_LENGTH - 1] = NONCE_ALPHABET[c];
+
+        unsigned int state[SHA1_STATE_WORDS];
+        memcpy(state, midstate, sizeof(state));
+        sha1_transform(state, tail);
+        if (tail_blocks == 2) {
+          sha1_transform(state, tail + SHA1_BLOCK_BYTES);
+        }
+        attempts++;
+
+        int matches = 1;
+        for (int i = 0; i < CHECKSUM_WORD_LENGTH; i++) {
+          if ((state[i] & mask[i]) != target[i]) {
+            matches = 0;
+          }
+        }
+        if (matches) {
+          atomic_store_min(&global_state->best_index, group_start - first + c);
+          found = 1;
+          break;
+        }
       }
+      group_start += count;
     }
   }
 
   atomic_fetch_add_explicit(&global_state->attempts, attempts,
                             memory_order_relaxed);
-  free(message);
   return NULL;
 }
 
@@ -88,8 +114,6 @@ static int search(const char *input, unsigned int input_len,
                   const search_options *opts, unsigned int num_threads,
                   uint64_t chunk_size, search_result *result) {
   shared_state shared = {
-      .input = input,
-      .input_len = input_len,
       .opts = opts,
       .chunk_size = chunk_size,
   };
@@ -105,6 +129,19 @@ static int search(const char *input, unsigned int input_len,
 
   *result = (search_result){0};
   double start = nonce_time_now();
+
+  sha1_context ctx;
+  sha1_init(&ctx);
+  const unsigned int full_blocks = input_len / SHA1_BLOCK_BYTES;
+  for (unsigned int i = 0; i < full_blocks; i++) {
+    sha1_transform(ctx.state, input + i * SHA1_BLOCK_BYTES);
+  }
+  memcpy(shared.midstate, ctx.state, sizeof(shared.midstate));
+
+  shared.tail_blocks =
+      nonce_build_tail(input, input_len, shared.tail, &shared.nonce_offset);
+  checksum_suffix_mask(opts->suffix, opts->suffix_len, shared.mask,
+                       shared.target);
 
   unsigned int started = 0;
   for (; started < num_threads; started++) {

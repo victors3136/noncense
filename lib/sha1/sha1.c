@@ -30,14 +30,15 @@ A million repetitions of "a"
 
 /*
  * Message schedule, computed in place in a 16-word ring buffer:
- * blk0(i) reads W[i] (i < 16), blk(i) derives W[i] for i >= 16.
+ * blk0(i) reads W[i] (i < 16), blk(i) derives
+ * W[i] = rol(W[i-3] ^ W[i-8] ^ W[i-14] ^ W[i-16], 1) for i >= 16.
  */
 /* I got the idea of expanding during the round function from SSLeay */
 #define blk0(i) block[i]
 #define blk(i)                                                                 \
-  (block[i & 15] = rol(block[(i + 13) & 15] ^ block[(i + 8) & 15] ^            \
-                           block[(i + 2) & 15] ^ block[i & 15],                \
-                       1))
+  (block[(i) % 16] = rol(block[((i)-3) % 16] ^ block[((i)-8) % 16] ^           \
+                             block[((i)-14) % 16] ^ block[((i)-16) % 16],      \
+                         1))
 
 /*
  * One SHA-1 step each. R0/R1: steps 0-19 (Ch), R2: 20-39 (Parity),
@@ -196,15 +197,16 @@ SHA1_HD void sha1_update(sha1_context *context, const char *data,
   unsigned int i; /* bytes of data consumed so far */
   unsigned int j; /* bytes already waiting in context->buffer */
 
+  /* count is the message length in bits, as a 64-bit {low, high} pair. */
   j = context->count[0];
-  if ((context->count[0] += len << 3) < j)
+  if ((context->count[0] += len * 8) < j)
     context->count[1]++;
-  context->count[1] += (len >> 29);
-  j = (j >> 3) & 63;
-  if ((j + len) > 63) {
-    sha1_copy(&context->buffer[j], data, (i = 64 - j));
+  context->count[1] += len >> 29; /* the bits of len * 8 above 32 */
+  j = (j / 8) % SHA1_BLOCK_BYTES;
+  if (j + len >= SHA1_BLOCK_BYTES) {
+    sha1_copy(&context->buffer[j], data, (i = SHA1_BLOCK_BYTES - j));
     sha1_transform(context->state, context->buffer);
-    for (; i + 63 < len; i += 64) {
+    for (; i + SHA1_BLOCK_BYTES <= len; i += SHA1_BLOCK_BYTES) {
       sha1_transform(context->state, &data[i]);
     }
     j = 0;
@@ -221,20 +223,21 @@ SHA1_HD void sha1_final(char digest[SHA1_DIGEST_BYTES], sha1_context *context) {
   char finalcount[8]; /* message bit length, big-endian */
   char c;
 
+  /* High word first, each word most significant byte first. */
   for (unsigned i = 0; i < 8; i++) {
-    finalcount[i] = (char)((context->count[(i >= 0b100 ? 0 : 1)] >>
-                            ((0b11 - (i & 0b11)) * 0b1000)) &
-                           0xFF); /* Endian independent */
+    const unsigned int word = context->count[i < 4 ? 1 : 0];
+    finalcount[i] = (char)((word >> (8 * (3 - i % 4))) & 0xFF);
   }
   c = (char)0x80;
   sha1_update(context, &c, 1);
-  while ((context->count[0] & 504) != 448) {
+  /* Zero-pad until 8 bytes are left in the block for the length. */
+  while ((context->count[0] / 8) % SHA1_BLOCK_BYTES != SHA1_BLOCK_BYTES - 8) {
     c = 0;
     sha1_update(context, &c, 1);
   }
   sha1_update(context, finalcount, 8); /* Should cause a SHA1Transform() */
   for (unsigned i = 0; i < SHA1_DIGEST_BYTES; i++) {
-    digest[i] = (char)((context->state[i >> 2] >> ((3 - (i & 3)) * 8)) & 255);
+    digest[i] = (char)((context->state[i / 4] >> (8 * (3 - i % 4))) & 0xFF);
   }
 }
 

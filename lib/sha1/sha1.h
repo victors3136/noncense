@@ -23,6 +23,7 @@ extern "C" {
  * sizes. */
 #define SHA1_STATE_WORDS 5
 #define SHA1_BLOCK_BYTES 64
+#define SHA1_BLOCK_MASK (SHA1_BLOCK_BYTES - 1)
 #define SHA1_DIGEST_BYTES 20
 
 /* Streaming hash state. Initialise with sha1_init() before use. */

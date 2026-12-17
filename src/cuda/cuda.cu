@@ -12,7 +12,8 @@
 #define DEFAULT_THREADS_PER_BLOCK 256
 #define DEFAULT_NONCES_PER_THREAD 256
 #define NO_MATCH ((unsigned long long)UINT64_MAX)
-#define TAIL_WORDS (2 * SHA1_BLOCK_BYTES / 4)
+#define NONCES_PER_GROUP NONCE_BASE
+#define BLOCK_WORDS (SHA1_BLOCK_BYTES / 4)
 
 #define CUDA_CHECK(call)                                                       \
   do {                                                                         \
@@ -24,9 +25,6 @@
     }                                                                          \
   } while (0)
 
-static_assert(NONCE_LENGTH == 10,
-              "the kernel packs nonces into two 64-bit words");
-
 typedef struct {
   int device;
   unsigned int blocks;
@@ -34,63 +32,83 @@ typedef struct {
   unsigned int nonces_per_thread;
 } launch_config;
 
+/* Read-only after setup: the parts of the hash shared by every nonce. */
 typedef struct {
   unsigned int midstate[SHA1_STATE_WORDS];
-  unsigned int tail[TAIL_WORDS];
-  unsigned int mask[SHA1_STATE_WORDS];
-  unsigned int target[SHA1_STATE_WORDS];
-  unsigned int nonce_word;
-  unsigned int nonce_shift;
-  unsigned int last_word;
-  unsigned int last_shift;
-} search_params;
+  char tail[2 * SHA1_BLOCK_BYTES];
+  unsigned int nonce_offset;
+  unsigned int mask[CHECKSUM_WORD_LENGTH];
+  unsigned int target[CHECKSUM_WORD_LENGTH];
+} shared_state;
 
-typedef void (*kernel_fn)(search_params, uint64_t, uint64_t,
-                          unsigned long long *);
+typedef void (*search_kernel_fn)(shared_state, uint64_t, uint64_t,
+                                 unsigned long long *);
 
-__constant__ char c_alphabet[64];
+__constant__ char device_alphabet[NONCE_BASE];
 
-static __device__ __forceinline__ unsigned int rotl(unsigned int x, int n) {
-  return __funnelshift_l(x, x, n);
+static __device__ __forceinline__ unsigned int rotate_left(unsigned int value,
+                                                           int bits) {
+  return __funnelshift_l(value, value, bits);
 }
 
+/* Same as the loads at the top of sha1_transform(). */
+static __device__ __forceinline__ unsigned int
+load_big_endian(const char bytes[4]) {
+  return (unsigned int)(unsigned char)bytes[0] << 24 |
+         (unsigned int)(unsigned char)bytes[1] << 16 |
+         (unsigned int)(unsigned char)bytes[2] << 8 |
+         (unsigned int)(unsigned char)bytes[3];
+}
+
+/* Device copy of nonce_encode(). */
+static __device__ void device_nonce_encode(uint64_t index,
+                                           char out[NONCE_LENGTH]) {
+  for (int pos = NONCE_LENGTH - 1; pos >= 0; pos--) {
+    out[pos] = device_alphabet[index % NONCE_BASE];
+    index /= NONCE_BASE;
+  }
+}
+
+/* sha1_transform() on 16 big-endian words, kept in registers. */
 static __device__ __forceinline__ void
-sha1_compress(unsigned int state[5], const unsigned int in[16]) {
+sha1_compress(unsigned int state[SHA1_STATE_WORDS],
+              const unsigned int block[BLOCK_WORDS]) {
+  /* w[t % 16] holds the message schedule word W[t]. */
   unsigned int w[16];
 #pragma unroll
-  for (int i = 0; i < 16; i++) {
-    w[i] = in[i];
+  for (int t = 0; t < 16; t++) {
+    w[t] = block[t];
   }
 
   unsigned int a = state[0], b = state[1], c = state[2], d = state[3],
                e = state[4];
 #pragma unroll
-  for (int i = 0; i < 80; i++) {
-    if (i >= 16) {
-      w[i & 15] = rotl(w[(i + 13) & 15] ^ w[(i + 8) & 15] ^
-                           w[(i + 2) & 15] ^ w[i & 15],
-                       1);
+  for (int t = 0; t < 80; t++) {
+    if (t >= 16) {
+      w[t % 16] = rotate_left(w[(t - 3) % 16] ^ w[(t - 8) % 16] ^
+                                  w[(t - 14) % 16] ^ w[(t - 16) % 16],
+                              1);
     }
     unsigned int f, k;
-    if (i < 20) {
-      f = (b & (c ^ d)) ^ d;
+    if (t < 20) {
+      f = (b & c) | (~b & d);
       k = 0x5A827999;
-    } else if (i < 40) {
+    } else if (t < 40) {
       f = b ^ c ^ d;
       k = 0x6ED9EBA1;
-    } else if (i < 60) {
-      f = (b & c) | (d & (b | c));
+    } else if (t < 60) {
+      f = (b & c) | (b & d) | (c & d);
       k = 0x8F1BBCDC;
     } else {
       f = b ^ c ^ d;
       k = 0xCA62C1D6;
     }
-    const unsigned int t = rotl(a, 5) + f + e + k + w[i & 15];
+    const unsigned int temp = rotate_left(a, 5) + f + e + k + w[t % 16];
     e = d;
     d = c;
-    c = rotl(b, 30);
+    c = rotate_left(b, 30);
     b = a;
-    a = t;
+    a = temp;
   }
   state[0] += a;
   state[1] += b;
@@ -99,227 +117,186 @@ sha1_compress(unsigned int state[5], const unsigned int in[16]) {
   state[4] += e;
 }
 
-/*
- * Each thread takes groups of 64 consecutive indices, which share their first
- * 9 nonce characters, so only the last character changes per nonce.
- */
-template <int BLOCKS>
-__global__ void search_kernel(const search_params params, uint64_t base,
-                              uint64_t count, unsigned long long *best) {
-  constexpr int WORDS = 16 * BLOCKS;
-  const uint64_t end = base + count;
-  const uint64_t last_group = (end - 1) >> 6;
-  const uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+template <int TAIL_BLOCKS>
+__global__ void search_kernel(const shared_state global_state,
+                              uint64_t batch_start, uint64_t batch_size,
+                              unsigned long long *best_index) {
+  constexpr int WORDS = TAIL_BLOCKS * BLOCK_WORDS;
+  const uint64_t batch_end = batch_start + batch_size;
+  const uint64_t thread_index =
+      (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const uint64_t stride =
+      (uint64_t)gridDim.x * blockDim.x * NONCES_PER_GROUP;
 
-  for (uint64_t group =
-           (base >> 6) + (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-       group <= last_group; group += stride) {
-    const uint64_t start = group << 6;
-    const unsigned int lo = start < base ? (unsigned int)(base - start) : 0;
-    const unsigned int hi = end - start < 64 ? (unsigned int)(end - start) : 64;
+  char tail[2 * SHA1_BLOCK_BYTES];
+  memcpy(tail, global_state.tail, sizeof(tail));
+  char *nonce = tail + global_state.nonce_offset;
 
-    uint64_t prefix_hi = 0;
-#pragma unroll
-    for (int pos = 0; pos < 8; pos++) {
-      prefix_hi |=
-          (uint64_t)(unsigned char)c_alphabet[(group >> (6 * (8 - pos))) & 0b00111111]
-          << (56 - 8 * pos);
-    }
-    const uint64_t prefix_lo = (uint64_t)(unsigned char)c_alphabet[group & 0b00111111]
-                               << 56;
+  /* Where the last nonce character sits: byte 0 is the top byte of a word. */
+  const unsigned int last_byte = global_state.nonce_offset + NONCE_LENGTH - 1;
+  const unsigned int last_word = last_byte / 4;
+  const unsigned int last_shift = 8 * (3 - last_byte % 4);
 
-    /* << (63 - s) << 1 instead of << (64 - s), which is undefined for s = 0. */
-    const unsigned int s = params.nonce_shift;
-    const uint64_t n01 = prefix_hi >> s;
-    const uint64_t n23 = (prefix_lo >> s) | ((prefix_hi << (63 - s)) << 1);
-    const unsigned int n[4] = {(unsigned int)(n01 >> 32), (unsigned int)n01,
-                               (unsigned int)(n23 >> 32), (unsigned int)n23};
+  /* Indices in a group differ only in the last nonce character. */
+  for (uint64_t group_start =
+           (batch_start / NONCES_PER_GROUP + thread_index) * NONCES_PER_GROUP;
+       group_start < batch_end; group_start += stride) {
+    const unsigned int first =
+        group_start < batch_start ? (unsigned int)(batch_start - group_start)
+                                  : 0;
+    const uint64_t remaining = batch_end - group_start;
+    const unsigned int count =
+        (remaining < NONCES_PER_GROUP ? (unsigned int)remaining
+                                      : NONCES_PER_GROUP) -
+        first;
 
-    unsigned int group_words[WORDS];
+    /* The last character is added per nonce, so leave its byte zero here. */
+    device_nonce_encode(group_start, nonce);
+    nonce[NONCE_LENGTH - 1] = 0;
+    unsigned int group_tail[WORDS];
 #pragma unroll
     for (int i = 0; i < WORDS; i++) {
-      const unsigned int rel = (unsigned int)i - params.nonce_word;
-      group_words[i] = params.tail[i] | (rel == 0 ? n[0] : 0) |
-                       (rel == 1 ? n[1] : 0) | (rel == 2 ? n[2] : 0) |
-                       (rel == 3 ? n[3] : 0);
+      group_tail[i] = load_big_endian(tail + 4 * i);
     }
 
-    for (unsigned int c = lo; c < hi; c++) {
-      const unsigned int last = (unsigned int)(unsigned char)c_alphabet[c]
-                                << params.last_shift;
+    for (unsigned int c = first; c < first + count; c++) {
+      const unsigned int last_char =
+          (unsigned int)(unsigned char)device_alphabet[c] << last_shift;
       unsigned int words[WORDS];
 #pragma unroll
       for (int i = 0; i < WORDS; i++) {
-        words[i] = group_words[i] |
-                   ((unsigned int)i == params.last_word ? last : 0);
+        words[i] =
+            group_tail[i] | ((unsigned int)i == last_word ? last_char : 0);
       }
 
-      unsigned int state[5] = {params.midstate[0], params.midstate[1],
-                               params.midstate[2], params.midstate[3],
-                               params.midstate[4]};
-      sha1_compress(state, words);
-      if (BLOCKS == 2) {
-        sha1_compress(state, words + 16);
-      }
-
-      unsigned int diff = 0;
+      unsigned int state[SHA1_STATE_WORDS];
 #pragma unroll
-      for (int i = 0; i < 5; i++) {
-        diff |= (state[i] ^ params.target[i]) & params.mask[i];
+      for (int i = 0; i < SHA1_STATE_WORDS; i++) {
+        state[i] = global_state.midstate[i];
       }
-      if (diff == 0) {
-        atomicMin(best, (unsigned long long)(start + c));
+      sha1_compress(state, words);
+      if (TAIL_BLOCKS == 2) {
+        sha1_compress(state, words + BLOCK_WORDS);
+      }
+
+      int matches = 1;
+#pragma unroll
+      for (int i = 0; i < CHECKSUM_WORD_LENGTH; i++) {
+        if ((state[i] & global_state.mask[i]) != global_state.target[i]) {
+          matches = 0;
+        }
+      }
+      if (matches) {
+        atomicMin(best_index, (unsigned long long)(group_start + c));
         return;
       }
     }
   }
 }
 
-/* The nonce, 0x80 and the 8-byte length must fit after the last full block. */
-static int tail_blocks(unsigned int input_len) {
-  const unsigned int needed =
-      input_len % SHA1_BLOCK_BYTES + NONCE_LENGTH + 1 + 8;
-  return needed <= SHA1_BLOCK_BYTES ? 1 : 2;
+static void setup_device(launch_config *config, search_kernel_fn kernel) {
+  CUDA_CHECK(cudaSetDevice(config->device));
+  /* Creates the context now, so it is not counted in the search time. */
+  CUDA_CHECK(cudaFree(0));
+
+  cudaDeviceProp properties;
+  CUDA_CHECK(cudaGetDeviceProperties(&properties, config->device));
+
+  int blocks_per_sm = 0;
+  CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+      &blocks_per_sm, kernel, (int)config->threads_per_block, 0));
+  if (blocks_per_sm == 0) {
+    fprintf(stderr, "kernel cannot run with %u threads per block\n",
+            config->threads_per_block);
+    exit(EXIT_USAGE);
+  }
+  if (config->blocks == 0) {
+    config->blocks =
+        (unsigned int)(properties.multiProcessorCount * blocks_per_sm);
+  }
+
+  printf("gpu     : %s (sm_%d%d, %d SMs, %d resident blocks/SM)\n",
+         properties.name, properties.major, properties.minor,
+         properties.multiProcessorCount, blocks_per_sm);
+  printf("launch  : %u blocks x %u threads x %u nonces = %llu per batch\n",
+         config->blocks, config->threads_per_block, config->nonces_per_thread,
+         (unsigned long long)config->blocks * config->threads_per_block *
+             config->nonces_per_thread);
 }
 
-static kernel_fn kernel_for(unsigned int input_len) {
-  return tail_blocks(input_len) == 1 ? &search_kernel<1> : &search_kernel<2>;
-}
+static int search(char *input, unsigned int input_len,
+                  const search_options *opts, const launch_config *config,
+                  search_kernel_fn kernel, search_result *result) {
+  unsigned long long *device_best_index;
+  unsigned long long best_index = NO_MATCH;
+  CUDA_CHECK(cudaMalloc(&device_best_index, sizeof(best_index)));
+  CUDA_CHECK(cudaMemcpy(device_best_index, &best_index, sizeof(best_index),
+                        cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpyToSymbol(device_alphabet, NONCE_ALPHABET, NONCE_BASE));
 
-static void prepare_params(const char *input, unsigned int input_len,
-                           const search_options *opts, search_params *params) {
-  memset(params, 0, sizeof(*params));
+  *result = search_result{};
+  double start = nonce_time_now();
 
+  shared_state shared = {};
+
+  /* The text's full blocks are the same for every nonce, so hash them once. */
   sha1_context ctx;
   sha1_init(&ctx);
   const unsigned int full_blocks = input_len / SHA1_BLOCK_BYTES;
   for (unsigned int i = 0; i < full_blocks; i++) {
     sha1_transform(ctx.state, input + i * SHA1_BLOCK_BYTES);
   }
-  memcpy(params->midstate, ctx.state, sizeof(params->midstate));
+  memcpy(shared.midstate, ctx.state, sizeof(shared.midstate));
 
-  const unsigned int rest = input_len % SHA1_BLOCK_BYTES;
-  const int blocks = tail_blocks(input_len);
-  unsigned char tail[2 * SHA1_BLOCK_BYTES] = {0};
-  memcpy(tail, input + full_blocks * SHA1_BLOCK_BYTES, rest);
-  tail[rest + NONCE_LENGTH] = 0x80;
-  const uint64_t bits = ((uint64_t)input_len + NONCE_LENGTH) * 8;
-  for (int i = 0; i < 8; i++) {
-    tail[blocks * SHA1_BLOCK_BYTES - 1 - i] = (unsigned char)(bits >> (8 * i));
-  }
-  for (int i = 0; i < TAIL_WORDS; i++) {
-    params->tail[i] = ((unsigned int)tail[4 * i] << 24) |
-                      ((unsigned int)tail[4 * i + 1] << 16) |
-                      ((unsigned int)tail[4 * i + 2] << 8) |
-                      (unsigned int)tail[4 * i + 3];
-  }
+  nonce_build_tail(input, input_len, shared.tail, &shared.nonce_offset);
+  checksum_suffix_mask(opts->suffix, opts->suffix_len, shared.mask,
+                       shared.target);
 
-  params->nonce_word = rest / 4;
-  params->nonce_shift = 8 * (rest % 4);
-  params->last_word = (rest + NONCE_LENGTH - 1) / 4;
-  params->last_shift = 24 - 8 * ((rest + NONCE_LENGTH - 1) % 4);
-
-  /* Suffix digit j is nibble k-1-j counted from the end of the checksum. */
-  const unsigned int k = opts->suffix_len;
-  for (unsigned int j = 0; j < k; j++) {
-    const char digit = opts->suffix[j];
-    const unsigned int value = digit <= '9' ? (unsigned int)(digit - '0')
-                                            : (unsigned int)(digit - 'a' + 10);
-    const unsigned int nibble = k - 1 - j;
-    const unsigned int shift = 4 * (nibble % 8);
-    params->mask[4 - nibble / 8] |= 0xFu << shift;
-    params->target[4 - nibble / 8] |= value << shift;
-  }
-}
-
-static void setup_device(launch_config *cfg, kernel_fn kernel) {
-  CUDA_CHECK(cudaSetDevice(cfg->device));
-  /* Creates the context now, so it is not counted in the search time. */
-  CUDA_CHECK(cudaFree(0));
-
-  cudaDeviceProp prop;
-  CUDA_CHECK(cudaGetDeviceProperties(&prop, cfg->device));
-
-  int blocks_per_sm = 0;
-  CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-      &blocks_per_sm, kernel, (int)cfg->threads_per_block, 0));
-  if (blocks_per_sm == 0) {
-    fprintf(stderr, "kernel cannot run with %u threads per block\n",
-            cfg->threads_per_block);
-    exit(EXIT_USAGE);
-  }
-  if (cfg->blocks == 0) {
-    cfg->blocks = (unsigned int)(prop.multiProcessorCount * blocks_per_sm);
-  }
-
-  printf("gpu     : %s (sm_%d%d, %d SMs, %d resident blocks/SM)\n", prop.name,
-         prop.major, prop.minor, prop.multiProcessorCount, blocks_per_sm);
-  printf("launch  : %u blocks x %u threads x %u nonces = %llu per batch\n",
-         cfg->blocks, cfg->threads_per_block, cfg->nonces_per_thread,
-         (unsigned long long)cfg->blocks * cfg->threads_per_block *
-             cfg->nonces_per_thread);
-}
-
-static int search(char *message, unsigned int input_len,
-                  const search_options *opts, const launch_config *cfg,
-                  kernel_fn kernel, search_result *result) {
-  const unsigned int suffix_len = opts->suffix_len;
-  memset(result, 0, sizeof(*result));
-
-  unsigned long long *d_best;
-  unsigned long long best = NO_MATCH;
-  CUDA_CHECK(cudaMalloc(&d_best, sizeof(best)));
-  CUDA_CHECK(cudaMemcpy(d_best, &best, sizeof(best), cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpyToSymbol(c_alphabet, NONCE_ALPHABET, 64));
-
-  const uint64_t batch = (uint64_t)cfg->blocks * cfg->threads_per_block *
-                         cfg->nonces_per_thread;
-  double start = nonce_time_now();
-
-  search_params params;
-  prepare_params(message, input_len, opts, &params);
-
-  for (uint64_t base = 0; base < opts->max_attempts && best == NO_MATCH;
-       base += batch) {
-    uint64_t count = opts->max_attempts - base;
-    if (count > batch) {
-      count = batch;
+  const uint64_t batch_size = (uint64_t)config->blocks *
+                              config->threads_per_block *
+                              config->nonces_per_thread;
+  for (uint64_t batch_start = 0;
+       batch_start < opts->max_attempts && best_index == NO_MATCH;
+       batch_start += batch_size) {
+    uint64_t count = opts->max_attempts - batch_start;
+    if (count > batch_size) {
+      count = batch_size;
     }
 
-    kernel<<<cfg->blocks, cfg->threads_per_block>>>(params, base, count,
-                                                    d_best);
+    kernel<<<config->blocks, config->threads_per_block>>>(
+        shared, batch_start, count, device_best_index);
     CUDA_CHECK(cudaGetLastError());
     /* Blocking copy, so it also waits for the kernel. */
-    CUDA_CHECK(
-        cudaMemcpy(&best, d_best, sizeof(best), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&best_index, device_best_index, sizeof(best_index),
+                          cudaMemcpyDeviceToHost));
     result->attempts += count;
   }
 
   result->seconds_ellapsed = nonce_time_now() - start;
-  CUDA_CHECK(cudaFree(d_best));
+  CUDA_CHECK(cudaFree(device_best_index));
 
-  if (best == NO_MATCH) {
+  if (best_index == NO_MATCH) {
     return 0;
   }
 
   /* Re-hash the match on the host to catch any GPU mismatch. */
+  const unsigned int suffix_len = opts->suffix_len;
   char checksum[CHECKSUM_BYTE_LENGTH];
-  nonce_encode(best, message + input_len);
-  sha1(checksum, message, input_len + NONCE_LENGTH);
+  nonce_encode(best_index, input + input_len);
+  sha1(checksum, input, input_len + NONCE_LENGTH);
   checksum_to_hex(checksum, result->checksum_hex);
   if (memcmp(result->checksum_hex + CHECKSUM_HEX_LENGTH - suffix_len,
              opts->suffix, suffix_len) != 0) {
     fprintf(stderr, "GPU reported nonce index %llu, but its checksum %s "
                     "does not end in %s\n",
-            best, result->checksum_hex, opts->suffix);
+            best_index, result->checksum_hex, opts->suffix);
     return -1;
   }
-  memcpy(result->nonce, message + input_len, NONCE_LENGTH);
+  memcpy(result->nonce, input + input_len, NONCE_LENGTH);
   result->found = 1;
   return 0;
 }
 
-/* Parses an integer in [min, max] into *out. Returns 0 or -1. */
 static int parse_range(const char *arg, char flag, unsigned long long min,
                        unsigned long long max, unsigned int *out) {
   char *end;
@@ -344,13 +321,13 @@ int main(int argc, char **argv) {
 
   search_options opts;
   search_options_init(&opts);
-  launch_config cfg = {0, 0, DEFAULT_THREADS_PER_BLOCK,
-                       DEFAULT_NONCES_PER_THREAD};
+  launch_config config = {0, 0, DEFAULT_THREADS_PER_BLOCK,
+                          DEFAULT_NONCES_PER_THREAD};
   unsigned int device = 0;
 
-  int opt;
-  while ((opt = getopt(argc, argv, SEARCH_OPTSTRING "d:b:t:n:h")) != -1) {
-    int handled = search_parse_option(opt, optarg, &opts);
+  int option;
+  while ((option = getopt(argc, argv, SEARCH_OPTSTRING "d:b:t:n:h")) != -1) {
+    int handled = search_parse_option(option, optarg, &opts);
     if (handled < 0) {
       return EXIT_USAGE;
     }
@@ -359,18 +336,19 @@ int main(int argc, char **argv) {
     }
 
     int invalid;
-    switch (opt) {
+    switch (option) {
     case 'd':
       invalid = parse_range(optarg, 'd', 0, 1023, &device);
       break;
     case 'b':
-      invalid = parse_range(optarg, 'b', 1, 1u << 30, &cfg.blocks);
+      invalid = parse_range(optarg, 'b', 1, 1u << 30, &config.blocks);
       break;
     case 't':
-      invalid = parse_range(optarg, 't', 1, 1024, &cfg.threads_per_block);
+      invalid = parse_range(optarg, 't', 1, 1024, &config.threads_per_block);
       break;
     case 'n':
-      invalid = parse_range(optarg, 'n', 1, 1u << 20, &cfg.nonces_per_thread);
+      invalid =
+          parse_range(optarg, 'n', 1, 1u << 20, &config.nonces_per_thread);
       break;
     default:
       search_print_usage(argv[0], extra_synopsis, extra_help);
@@ -384,7 +362,7 @@ int main(int argc, char **argv) {
   if (search_validate_options(&opts) != 0) {
     return EXIT_USAGE;
   }
-  cfg.device = (int)device;
+  config.device = (int)device;
 
   unsigned int input_len;
   char *message = search_load_message(&opts, &input_len);
@@ -393,13 +371,15 @@ int main(int argc, char **argv) {
   }
 
   search_print_header(input_len, &opts);
-  const kernel_fn kernel = kernel_for(input_len);
+  const search_kernel_fn kernel = nonce_tail_blocks(input_len) == 1
+                                      ? &search_kernel<1>
+                                      : &search_kernel<2>;
   double init_start = nonce_time_now();
-  setup_device(&cfg, kernel);
+  setup_device(&config, kernel);
   printf("init    : %.3f s\n", nonce_time_now() - init_start);
 
   search_result result;
-  int failed = search(message, input_len, &opts, &cfg, kernel, &result);
+  int failed = search(message, input_len, &opts, &config, kernel, &result);
   free(message);
   if (failed) {
     return EXIT_USAGE;
